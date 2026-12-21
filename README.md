@@ -8,10 +8,13 @@ Two versions of the sketch are provided — one for **Gmail** and one for **Brev
 
 - **Real-time Monitoring**: Detects when a door or window is opened or closed.
 - **Email Alerts**: Sends immediate email notifications for any change in the sensor's status.
-- **Multi-Network Wi-Fi**: Can attempt to connect to a list of pre-configured Wi-Fi networks.
-- **LED Status Indicator**: Uses the built-in LED to indicate the sensor's status (ON for open, OFF for closed) and blinks to confirm an email has been sent.
+- **Preferred and Fallback Wi-Fi**: Tries the primary network first, uses a fallback when needed, and periodically retries the primary.
+- **Queued Alerts (Brevo)**: Retains up to 32 transitions in order while Wi-Fi or SMTP is unavailable. Retries start 30 seconds after a failed attempt finishes.
+- **Responsive Sensor (Brevo)**: A separate sampling task monitors GPIO23 during Wi-Fi and email waits.
+- **LED Status Indicator**: The Brevo version keeps the built-in LED ON for open and OFF for closed, without email-confirmation blinking. The Gmail example retains its original blink behavior.
 - **Simple Debouncing**: Implements a software debounce timer to prevent false triggers from sensor "bouncing."
 - **Two SMTP Providers**: Choose between Gmail (App Password) or Brevo (SMTP key) for sending emails.
+- **Status Page (Brevo)**: A read-only JSON page at `GET /status` on port 80, for a monitoring system to poll. It has no login, so use it only on a network you trust.
 
 ## Project Structure
 
@@ -54,7 +57,7 @@ The wiring is minimal because the project utilizes the ESP32's internal pull-up 
 
 1. **Arduino IDE** or **PlatformIO**.
 2. **ESP32 Board Support Package**: If using the Arduino IDE, ensure you have the ESP32 boards installed via the Board Manager.
-3. **ESP_Mail_Client Library**: Install via the Arduino Library Manager — search for `ESP_Mail_Client`.
+3. **ESP_Mail_Client Library**: The Brevo build needs version **3.4.24** with the checked patch described below (the patch script accepts only that version), and ESP32 board package **3.3.12 or later**.
 
 ## Configuration
 
@@ -62,13 +65,68 @@ Before uploading, open the sketch for your chosen provider and fill in the `USER
 
 ### Wi-Fi Credentials (both versions)
 
-Add your Wi-Fi network SSID(s) and password(s) to the `credentials` array:
+For the Brevo sketch, copy its example secrets file and edit only the ignored copy:
 
-```cpp
-WifiCredential credentials[] = {
-  {"YOUR_WIFI_SSID", "YOUR_WIFI_PASSWORD"},
-  // {"AnotherSSID", "AnotherPassword"}
-};
+```bash
+cp brevo/secrets.example.h brevo/secrets.h
+```
+
+Set the primary and fallback SSIDs/passwords plus the Brevo fields in
+`brevo/secrets.h`. The file is excluded by `.gitignore`; do not commit it.
+The primary is retried every five minutes while the device is using fallback.
+Undelivered transitions are retained in a 32-entry RAM queue and sent oldest
+first. If it fills, newer transitions are dropped, the serial health output
+reports the count, and subsequent emails include an overflow warning. A reboot
+or power loss clears the queue. Successful SMTP acceptance removes an event;
+inbox receipt is a separate step, and retries after an ambiguous acknowledgement
+can produce duplicates. Every email uses the original subject
+`Alert: Sensor Status Changed!`, allowing the mail client to group alerts with
+matching subjects. OPEN/CLOSED and observation time (or uptime before clock
+sync) remain in the body. There is no event sequence counter or persistent
+thread storage. Conversation grouping is controlled by the receiving mail
+client; a matching subject alone does not guarantee it.
+
+### Brevo build preparation
+
+The checked patch fixes fragmented SMTP responses and socket cleanup before
+STARTTLS in ESP Mail Client 3.4.24, plus its response timeout units. Apply it to
+an isolated copy of that exact library, then select that copy for compilation.
+Do not silently use an unpatched library. The script validates upstream file
+checksums, rejects unexpected changes, and verifies an already-patched copy.
+
+```sh
+python3 tools/patch_mail_client.py /absolute/path/to/build-libraries/ESP_Mail_Client
+python3 tests/test_mail_client.py /absolute/path/to/build-libraries/ESP_Mail_Client
+```
+
+The protocol tests compile the library's actual response and socket-stop
+functions against timed TCP fixtures. They cover fragmented replies, a
+single-byte first packet, short terminal responses, partial/incomplete timeouts,
+negative replies and plain/TLS socket shutdown. The host tests need Python 3.11+
+and a C++17 compiler; the firmware uses the existing ESP32 SDK and mail library,
+with no additional firmware dependency.
+
+Run the pure sensor/retry checks with:
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror /absolute/path/to/repository/tests/test_door_state.cpp -o /absolute/path/to/test-output/door-test
+/absolute/path/to/test-output/door-test
+```
+
+Run the status page request and JSON checks with:
+
+```sh
+python3 /absolute/path/to/repository/tests/test_status_http.py
+```
+
+These helper fixtures do not replace device tests of simultaneous sampling and
+network failure. The FIFO is an SDK queue; full-queue and power-loss behavior
+remain explicit limits rather than guaranteed lossless delivery.
+
+The original fixed subject also has a source-contract regression check:
+
+```sh
+python3 /absolute/path/to/repository/tests/test_notification_contract.py
 ```
 
 ---
@@ -137,14 +195,27 @@ Uses Brevo's SMTP relay with STARTTLS on port 587. Requires a Brevo **SMTP key**
 
 ## How It Works
 
-1. **Setup**: On startup, the ESP32 initializes the serial monitor, configures the reed switch pin (`GPIO 23`) with an internal pull-up resistor, and sets the LED pin as an output. It then connects to one of the specified Wi-Fi networks.
-2. **Loop**: The main loop continuously reads the state of the reed switch.
-3. **State Change Detection**: A simple 50ms debounce timer checks for a stable state change. When a confirmed change from `HIGH` (open) to `LOW` (closed) or vice-versa occurs, it triggers an action.
-4. **Action**:
-   - The built-in LED is turned ON if the sensor state is `HIGH` (door open) and OFF if `LOW` (door closed).
-   - The `sendEmailNotification()` function is called.
-5. **Email Notification**: The ESP32 connects to the SMTP server, composes an HTML email indicating the new sensor status ("OPEN" or "CLOSED"), and sends it to the recipient. The LED blinks three times as a visual confirmation.
-6. **Wi-Fi Handling**: If the Wi-Fi connection is lost, the device will attempt to reconnect before trying to send another email. If it cannot connect to any of the provided networks, it will reboot after 30 seconds.
+The following describes the Brevo version. The Gmail example is unchanged.
+
+1. **Setup**: Configure GPIO23 with its internal pull-up and GPIO2 as the LED. The initial state sets the LED but does not generate an email.
+2. **Sampling**: A dedicated task samples every 5ms and accepts a change after 50ms of stable input. Network calls cannot block this task. It alone controls the LED and adds transitions to the queue.
+3. **Delivery**: The main loop sends the oldest queued event using a fresh TCP connection with STARTTLS. The mail session and its configuration have matching lifetimes; failed connections are closed before retry. Failed attempts leave that event in place. SMTP response waits have a ten-second limit, and retries wait 30 seconds after the failure completes.
+4. **Wi-Fi**: On boot or disconnection, try primary then fallback. Both failing leaves the queue intact and starts a ten-second reconnect cooldown, without repeatedly rebooting. On fallback, retry primary every five minutes. The sensor continues sampling throughout.
+5. **Diagnostics**: Serial output at 115200 baud reports event acceptance, SMTP error codes, uptime, current door state, Wi-Fi status, queue depth, dropped transitions and free memory. Health output is nominally every minute but can be delayed by a network call. It is a local diagnostic, not an independent offline alert.
+6. **Status page**: A separate task answers `GET /status` on port 80 with one JSON object: firmware label, uptime, clock, reset reason, door state, change count and last change time, Wi-Fi profile (`primary` or `fallback`), signal strength, queued and dropped alerts, accepted and failed email attempts, free memory and stack marks. It is plain HTTP with no login, so anything on the same network can read the door state. It accepts only that one request, limits a request to 512 bytes and 2 seconds, and uses the core's plain TCP server, not its web server library. A device that is off cannot answer, so silence needs its own alert.
+
+### Bench test
+
+With no switch attached, GPIO23 reads OPEN and produces no transition. Connect
+only GPIO23 to GND for at least 50ms to simulate CLOSED; remove it to simulate
+OPEN. Do not connect either signal to 3V3 or 5V. The blue LED should immediately
+follow the debounced state, even while email is retrying. Test several cycles
+and check both the serial SMTP acceptance and actual inbox delivery.
+
+Wi-Fi association does not prove Internet/SMTP reachability. A working primary
+network with failed upstream delivery keeps retrying SMTP; it does not select
+fallback solely because an email failed. RAM queue survival across a power loss
+is not provided.
 
 ## Upload and Run
 
@@ -154,3 +225,18 @@ Uses Brevo's SMTP relay with STARTTLS on port 587. Requires a Brevo **SMTP key**
 4. In the Arduino IDE, select your ESP32 board model and the correct COM port.
 5. Click **Upload** to flash the code to the device.
 6. Open the Serial Monitor at a baud rate of `115200` to see status messages and debug information.
+
+For a command-line build, stage the Brevo sketch as a directory whose main
+`.ino` filename matches the directory, include `door_state.h`, `status_http.h` and the private
+`secrets.h`, and select the patched library copy. Keep compiled images private:
+they contain credentials even though the source header is gitignored. Remove
+the private staging header once the build finishes.
+
+## Support
+
+If this project is useful to you, consider supporting it:
+
+- [Buy Me a Coffee](https://buymeacoffee.com/joshmein)
+- BTC: `bc1qt4r02qp2w3gt8qfdepg89cmtfaaf6at33qd44r`
+- ETH: `0xdBE0d9a2737cBB627F55c33Ac06AD66743731E15`
+- XRP: `rPgJhTe2prZnrMFoUZ3pJj9MMKLmyDUy65`

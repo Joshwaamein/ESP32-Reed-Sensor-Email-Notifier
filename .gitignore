@@ -1,0 +1,12 @@
+# Local credentials used to build the sketches.
+**/secrets.h
+
+# Arduino build output.
+build/
+*.bin
+*.elf
+*.map
+
+# Host-side test caches.
+__pycache__/
+*.pyc
